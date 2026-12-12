@@ -1,0 +1,49 @@
+From 0d5a1d6aa6bf1feae01bc388804c2e848feea60c Mon Sep 17 00:00:00 2001
+From: sn113 <sn113@localhost>
+Date: Sat, 12 Dec 2026 21:26:49 +0000
+Subject: [PATCH 5/5] Test the edge-sliver press point
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../src/driver/action-target.test.mjs         | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/package/elo-browser/src/driver/action-target.test.mjs b/package/elo-browser/src/driver/action-target.test.mjs
+index ec3c168..c3643a9 100644
+--- a/package/elo-browser/src/driver/action-target.test.mjs
++++ b/package/elo-browser/src/driver/action-target.test.mjs
+@@ -206,3 +206,31 @@ test("action targeting chooses a real inline fragment instead of the bounding-bo
+ 
+   assert.deepEqual(actionPointForElement(target), { x: 740, y: 110 });
+ });
++
++test("action targeting takes the element center when only a sliver shows at the viewport edge", () => {
++  const { actionPointForElement } = Function(`
++    ${HIT_TARGET_HELPERS}
++    return { actionPointForElement };
++  `)();
++  const at = (rect) => ({
++    ownerDocument: { defaultView: { innerWidth: 800, innerHeight: 600 } },
++    getClientRects: () => [rect],
++    getBoundingClientRect: () => rect,
++  });
++
++  // 0.6875px of a 40px-high button shows above the bottom edge.
++  assert.deepEqual(
++    actionPointForElement(at({ left: 100, top: 599.3125, right: 300, bottom: 639.3125, width: 200, height: 40 })),
++    { x: 200, y: 619.3125 },
++  );
++  // A strip of at least 4px is still pressed where it shows.
++  assert.deepEqual(
++    actionPointForElement(at({ left: 100, top: 590, right: 300, bottom: 630, width: 200, height: 40 })),
++    { x: 200, y: 595 },
++  );
++  // An element thinner than 4px is pressed where it shows.
++  assert.deepEqual(
++    actionPointForElement(at({ left: 100, top: 300, right: 300, bottom: 302, width: 200, height: 2 })),
++    { x: 200, y: 301 },
++  );
++});
+-- 
+2.43.0
+

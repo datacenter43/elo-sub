@@ -1,0 +1,55 @@
+From 34c8af2e8b1a74a0573aca83ca642884572a6045 Mon Sep 17 00:00:00 2001
+From: sn113 <sn113@localhost>
+Date: Sat, 12 Dec 2026 21:24:41 +0000
+Subject: [PATCH 4/5] Do not let an unanswered CDP command hold the host
+ process open
+
+A script that only opens its task space ends while the tab attach is still in
+flight; the host then closes the connection and the command's 15 s timeout
+kept the process alive until it fired.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ package/elo-browser/src/browser-runtime.ts | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/package/elo-browser/src/browser-runtime.ts b/package/elo-browser/src/browser-runtime.ts
+index 506d1b6..09812e7 100644
+--- a/package/elo-browser/src/browser-runtime.ts
++++ b/package/elo-browser/src/browser-runtime.ts
+@@ -611,8 +611,8 @@ const SAME_DOCUMENT_NAVIGATION_TYPES = new Set([
+ 
+ /**
+  * Options for one command. `background`: nothing waits on the answer to
+- * finish the run, so its timeout must not keep the process alive (a command
+- * still unanswered when the host closes the connection never settles).
++ * finish the run. No command's timeout keeps the process alive (see rawCdp),
++ * so the flag only marks such commands for readers.
+  */
+ export type CdpCommandOptions = { background?: boolean };
+ 
+@@ -621,7 +621,7 @@ function rawCdp(
+   params: any = {},
+   sessionId = undefined,
+   timeoutMs = responseTimeoutMs(),
+-  { background = false }: CdpCommandOptions = {},
++  _options: CdpCommandOptions = {},
+ ) {
+   const runtime = browserElo();
+   bindRuntimeCallbacks(runtime);
+@@ -649,7 +649,11 @@ function rawCdp(
+           : new CdpRequestTimeoutError(method, timeoutMs, sessionId),
+       );
+     }, timeoutMs);
+-    if (background) timer.unref?.();
++    // The host's connection keeps the process alive while it can still answer;
++    // once the host closes it after the script, an unanswered command never
++    // settles, and its timeout must not hold the process open (a script that
++    // only opens its task space ends while the tab attach is still in flight).
++    timer.unref?.();
+     pending.set(id, {
+       method,
+       sessionId,
+-- 
+2.43.0
+
