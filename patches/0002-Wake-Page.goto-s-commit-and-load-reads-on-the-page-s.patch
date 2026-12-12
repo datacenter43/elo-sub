@@ -1,0 +1,200 @@
+From ad0e4c71d738c7dc535f8ddab8fbcf57ad9309bc Mon Sep 17 00:00:00 2001
+From: sn113 <sn113@localhost>
+Date: Sat, 12 Dec 2026 19:14:42 +0000
+Subject: [PATCH 2/2] Wake Page.goto's commit and load reads on the page's own
+ events
+
+The commit and load waits polled every 15 and 20 ms. A read that ran just
+before the load event left the wait asleep for up to a full poll interval
+after the document was there. Page.goto now passes a sleep that its main
+frame's commit and load events end early; the reads still decide.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ package/elo-browser/src/driver/page-waits.ts | 20 +++++-
+ package/elo-browser/src/page-model.ts        | 75 +++++++++++++++++---
+ 2 files changed, 84 insertions(+), 11 deletions(-)
+
+diff --git a/package/elo-browser/src/driver/page-waits.ts b/package/elo-browser/src/driver/page-waits.ts
+index 226c3b9..e955ff7 100644
+--- a/package/elo-browser/src/driver/page-waits.ts
++++ b/package/elo-browser/src/driver/page-waits.ts
+@@ -124,6 +124,13 @@ export type PageNavigationOptions = {
+    * document embeds frames, so the caller need not ask again.
+    */
+   frames?: { embeds?: boolean };
++  /**
++   * Sleep between the commit and load reads. The Page passes one that its
++   * own commit and load events end early, so the next read goes out as soon
++   * as the document is there instead of at the next poll tick; the reads
++   * still decide.
++   */
++  sleep?: (ms: number) => Promise<void>;
+ };
+ 
+ export type PageWaitForURLOptions = {
+@@ -646,6 +653,7 @@ export async function navigateInPage(
+       timeoutMs,
+       waitUntil,
+       readAlongProbe,
++      options.sleep,
+     );
+     committed = true;
+     if (waitUntil === "commit") return;
+@@ -664,6 +672,7 @@ export async function navigateInPage(
+       },
+       options.frames,
+       firstProbeCommitted ? loadRead : undefined,
++      options.sleep,
+     );
+   } catch (error) {
+     if (previousProbe) previousFrame = await previousProbe;
+@@ -997,6 +1006,7 @@ async function waitForNavigationCommit(
+   waitUntil: PageGotoWaitUntil,
+   /** Sent right behind the first probe, on the same session. */
+   alongFirstProbe?: () => void,
++  sleep?: (ms: number) => Promise<void>,
+ ): Promise<boolean> {
+   // CDP omits loaderId for a same-document navigation. Page.navigate has
+   // already committed that URL change, and the existing document has already
+@@ -1033,7 +1043,8 @@ async function waitForNavigationCommit(
+     }
+     const waitMs = deadline - services.now();
+     if (waitMs <= 0) break;
+-    await services.sleep(Math.min(15, waitMs));
++    if (sleep) await sleep(Math.min(15, waitMs));
++    else await services.sleep(Math.min(15, waitMs));
+   }
+   throw navigationTimeout(timeoutMs, waitUntil);
+ }
+@@ -1149,6 +1160,8 @@ export async function waitForLoadStateInPage(
+   frames?: { embeds?: boolean },
+   /** Internal: a LOAD_FRAMES_EXPRESSION read already sent to this document. */
+   firstRead?: Promise<unknown>,
++  /** Internal: see PageNavigationOptions.sleep. */
++  sleep?: (ms: number) => Promise<void>,
+ ): Promise<void> {
+   if (
+     state !== "domcontentloaded" &&
+@@ -1168,6 +1181,7 @@ export async function waitForLoadStateInPage(
+       timeoutMs,
+       frames,
+       firstRead,
++      sleep,
+     );
+     return;
+   }
+@@ -1192,6 +1206,7 @@ async function waitForDocumentReadyState(
+   timeoutMs: number,
+   frames?: { embeds?: boolean },
+   firstRead?: Promise<unknown>,
++  sleep?: (ms: number) => Promise<void>,
+ ): Promise<void> {
+   const reportFrames = state === "load" && frames !== undefined;
+   if (reportFrames && firstRead) {
+@@ -1248,7 +1263,8 @@ async function waitForDocumentReadyState(
+       return;
+     const waitMs = deadline - services.now();
+     if (waitMs <= 0) break;
+-    await services.sleep(Math.min(20, waitMs));
++    if (sleep) await sleep(Math.min(20, waitMs));
++    else await services.sleep(Math.min(20, waitMs));
+   }
+   throw new Error(
+     `page.waitForLoadState(${state}) timed out after ${timeoutMs}ms`,
+diff --git a/package/elo-browser/src/page-model.ts b/package/elo-browser/src/page-model.ts
+index c0f70b2..e696e05 100644
+--- a/package/elo-browser/src/page-model.ts
++++ b/package/elo-browser/src/page-model.ts
+@@ -2093,15 +2093,21 @@ class Page {
+     const { receipt } = await this.#runActionBoundary(
+       page,
+       async (sessionId) => {
+-        const navigation = navigateInPage(this.#services, sessionId, url, {
+-          referer: options.referer,
+-          timeoutMs,
+-          waitUntil,
+-          deadline,
+-          frames,
+-        });
+-        warmPageCallPlans();
+-        await navigation;
++        const wake = this.#navigationWake(page.targetId);
++        try {
++          const navigation = navigateInPage(this.#services, sessionId, url, {
++            referer: options.referer,
++            timeoutMs,
++            waitUntil,
++            deadline,
++            frames,
++            sleep: wake.sleep,
++          });
++          warmPageCallPlans();
++          await navigation;
++        } finally {
++          wake.dispose();
++        }
+         // The new document's handle for page calls, read while the
+         // navigation's last checks are answered.
+         this.#pageCallWindow(page.targetId, sessionId, true);
+@@ -3896,6 +3902,57 @@ class Page {
+     );
+   }
+ 
++  /**
++   * A sleep for Page.goto's commit and load reads that this Page's own
++   * main-frame commit and load events end early. Events only shorten a
++   * sleep; the reads still decide, so a missed or unrelated event costs
++   * nothing beyond one extra read.
++   */
++  #navigationWake(targetId: string): {
++    sleep(ms: number): Promise<void>;
++    dispose(): void;
++  } {
++    // Set by an event that arrives while a read is in flight, so the sleep
++    // after a read that ran just before the event is skipped.
++    let pending = false;
++    let wake: (() => void) | undefined;
++    const isMainFrame = (params: any) =>
++      !params?.frameId || params.frameId === targetId;
++    const stop = this.#services.subscribePageEvents(targetId, (event) => {
++      const method = event?.method;
++      const params = event?.params || {};
++      if (
++        method === "Page.loadEventFired" ||
++        method === "Page.domContentEventFired" ||
++        (method === "Page.frameNavigated" && !params.frame?.parentId) ||
++        (method === "Page.frameStoppedLoading" && isMainFrame(params))
++      ) {
++        pending = true;
++        wake?.();
++      }
++    });
++    return {
++      sleep: async (ms: number) => {
++        if (pending) {
++          pending = false;
++          return;
++        }
++        await Promise.race([
++          this.#services.sleep(ms),
++          new Promise<void>((resolve) => {
++            wake = resolve;
++          }),
++        ]);
++        wake = undefined;
++        pending = false;
++      },
++      dispose: () => {
++        wake?.();
++        stop();
++      },
++    };
++  }
++
+   /**
+    * Observe whether an input action sends the main frame to a new document
+    * (a followed link, a submitted form) and let the action return once that
+-- 
+2.43.0
+

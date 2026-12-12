@@ -1,0 +1,101 @@
+From 5dd99ae152f5a316a2c7ecd4f905662593f96bed Mon Sep 17 00:00:00 2001
+From: sn113 <sn113@localhost>
+Date: Sat, 12 Dec 2026 19:14:42 +0000
+Subject: [PATCH 1/2] Skip re-selecting the task space the connection already
+ has selected
+
+Elo keeps the selected task space per control connection, and every
+selection this process makes goes through the wrapped useTaskSpace. The
+native gate selected the space again before each page operation, which
+put a native round trip in front of every call; it now skips the call when
+the recorded selection already names that space.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ package/elo-browser/src/index.ts           |  4 +++-
+ package/elo-browser/src/native-gate.ts     |  6 +++++
+ package/elo-browser/src/space-selection.ts | 26 ++++++++++++++++++++++
+ 3 files changed, 35 insertions(+), 1 deletion(-)
+ create mode 100644 package/elo-browser/src/space-selection.ts
+
+diff --git a/package/elo-browser/src/index.ts b/package/elo-browser/src/index.ts
+index f182424..d2d29ed 100644
+--- a/package/elo-browser/src/index.ts
++++ b/package/elo-browser/src/index.ts
+@@ -16,6 +16,7 @@ import {
+   resetSink,
+ } from "./output-sink.js";
+ import { runMain } from "./run.js";
++import { spaceSelectionFor } from "./space-selection.js";
+ import { installStaleEloBrowserGuard } from "./skill-migration.js";
+ import { emitUpdateNotice } from "./update-notice.js";
+ import { installPageContextGuard } from "./page-context-guard.js";
+@@ -123,7 +124,8 @@ export function installEloSdk(
+     target.elo.helpers = installed;
+     target.elo.learnings = {};
+     if (!(target.elo as Record<symbol, unknown>)[ELO_WRAPPED]) {
+-      const taskSelection: { spaceId?: unknown } = {};
++      // Shared with the native gate, which skips re-selecting the same space.
++      const taskSelection = spaceSelectionFor(target.elo);
+       wrapCreateTab(target.elo);
+       wrapUseTaskSpace(target.elo, taskSelection);
+       wrapInvalidating(
+diff --git a/package/elo-browser/src/native-gate.ts b/package/elo-browser/src/native-gate.ts
+index 2c1d4f1..c0e7c4c 100644
+--- a/package/elo-browser/src/native-gate.ts
++++ b/package/elo-browser/src/native-gate.ts
+@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
+ 
+ import { browserElo, ensureSession } from "./browser-runtime.js";
+ import { invokeElo } from "./elo-errors.js";
++import { selectedSpaceOf } from "./space-selection.js";
+ 
+ type SpaceScope = {
+   spaceId: number;
+@@ -153,6 +154,11 @@ const defaultGate = new NativeOperationGate({
+     if (typeof elo.useTaskSpace !== "function") {
+       throw new Error("withSpace requires elo.useTaskSpace");
+     }
++    // Elo keeps the selected space per control connection and every
++    // selection this process makes is recorded (space-selection.ts): when the
++    // record already names this space, selecting it again changes nothing and
++    // would only add a native round trip in front of every page operation.
++    if (selectedSpaceOf(elo) === spaceId) return;
+     await invokeElo("withSpace", () => elo.useTaskSpace(spaceId));
+   },
+   ensureSession,
+diff --git a/package/elo-browser/src/space-selection.ts b/package/elo-browser/src/space-selection.ts
+new file mode 100644
+index 0000000..03874b7
+--- /dev/null
++++ b/package/elo-browser/src/space-selection.ts
+@@ -0,0 +1,26 @@
++/**
++ * The task space each Elo runtime last selected through its wrapped
++ * useTaskSpace (see index.ts). Elo keeps the selected space per control
++ * connection, and this process's selections all go through that wrapper, so
++ * while the record names a space, selecting the same space again changes
++ * nothing. The record is cleared whenever a call could change what the
++ * connection has selected (creating, claiming or closing a space).
++ */
++const selections = new WeakMap<object, { spaceId?: unknown }>();
++
++/** The record kept for one runtime object, created on first use. */
++export function spaceSelectionFor(elo: object): { spaceId?: unknown } {
++  let selection = selections.get(elo);
++  if (!selection) {
++    selection = {};
++    selections.set(elo, selection);
++  }
++  return selection;
++}
++
++/** The space the runtime's last successful useTaskSpace selected, when known. */
++export function selectedSpaceOf(elo: unknown): unknown {
++  return elo && typeof elo === "object"
++    ? selections.get(elo)?.spaceId
++    : undefined;
++}
+-- 
+2.43.0
+
